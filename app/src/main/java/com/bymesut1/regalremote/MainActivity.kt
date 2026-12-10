@@ -66,6 +66,8 @@ class MainActivity : Activity() {
 
     private fun addr(): Int = prefs.getInt("addr_${proto()}", 0)
 
+    private fun name(k: Key) = k.label.ifEmpty { k.id }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("regal", Context.MODE_PRIVATE)
@@ -112,6 +114,15 @@ class MainActivity : Activity() {
         top.addView(scanBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(top)
 
+        // İkinci satır: manuel kod
+        val top2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val manualBtn = Button(this).apply {
+            text = "✎ Manuel kod gönder"
+            setOnClickListener { openManual(null) }
+        }
+        top2.addView(manualBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(top2)
+
         statusTv = TextView(this).apply {
             textSize = 12f
             setPadding(dp(4), dp(4), dp(4), dp(8))
@@ -126,6 +137,10 @@ class MainActivity : Activity() {
                     textSize = 16f
                     if (k.color != null) backgroundTintList = ColorStateList.valueOf(k.color)
                     setOnClickListener { onKey(k) }
+                    setOnLongClickListener {
+                        openManual(k)
+                        true
+                    }
                 }
                 val lp = LinearLayout.LayoutParams(0, dp(56), 1f)
                 lp.setMargins(dp(3), dp(3), dp(3), dp(3))
@@ -146,8 +161,7 @@ class MainActivity : Activity() {
         statusTv.text = when {
             e == null || !e.hasIrEmitter() -> "⚠ Bu telefonda IR vericisi bulunamadı."
             scanMode -> "Tarama modu: bir tuşa bas, sonra TV tepki verince kaydet."
-            proto() == "NEC" -> "NEC: kodu olmayan tuşlar için Taramayı aç."
-            else -> "RC5 hazır. Tuş çalışmazsa Tarama ile kodu bul ya da NEC'e geç."
+            else -> "İpucu: bir tuşa UZUN BASARAK ona manuel kod satırı yazabilirsin."
         }
     }
 
@@ -159,31 +173,170 @@ class MainActivity : Activity() {
             startScan(k)
             return
         }
+        // Manuel yazılmış kod satırı varsa öncelik onda
+        val line = prefs.getString("line_${k.id}", "") ?: ""
+        if (line.isNotBlank()) {
+            sendLine(line)
+            return
+        }
         val c = getCode(k)
         if (c < 0) {
-            Toast.makeText(this, "${k.label.ifEmpty { k.id }} için kod yok. Tarama modunu kullan.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "${name(k)} için kod yok. Tarama ya da uzun basıp manuel kod gir.", Toast.LENGTH_SHORT).show()
             return
         }
         transmitCode(proto(), addr(), c)
     }
 
-    private fun transmitCode(proto: String, addr: Int, cmd: Int) {
+    // ---------- Gönderim ----------
+
+    private fun transmitRaw(freq: Int, pattern: IntArray) {
         val e = ir
         if (e == null || !e.hasIrEmitter()) {
             Toast.makeText(this, "IR vericisi yok", Toast.LENGTH_SHORT).show()
             return
         }
         try {
-            if (proto == "NEC") {
-                e.transmit(38000, IrEncoder.nec(addr, cmd))
-            } else {
-                toggle = !toggle
-                e.transmit(36000, IrEncoder.rc5(addr and 31, cmd and 127, toggle))
-            }
+            e.transmit(freq, pattern)
         } catch (ex: Exception) {
             Toast.makeText(this, "Gönderim hatası: ${ex.message}", Toast.LENGTH_LONG).show()
         }
     }
+
+    private fun transmitCode(proto: String, addr: Int, cmd: Int) {
+        if (proto == "NEC") {
+            transmitRaw(38000, IrEncoder.nec(addr, cmd))
+        } else {
+            toggle = !toggle
+            transmitRaw(36000, IrEncoder.rc5(addr and 31, cmd and 127, toggle))
+        }
+    }
+
+    private fun sendLine(line: String): Boolean {
+        val r = parseLine(line)
+        if (r == null) {
+            Toast.makeText(this, "Kod satırı anlaşılamadı", Toast.LENGTH_LONG).show()
+            return false
+        }
+        transmitRaw(r.first, r.second)
+        return true
+    }
+
+    private fun num(x: String): Int? =
+        if (x.startsWith("0x", true)) x.substring(2).toIntOrNull(16) else x.toIntOrNull()
+
+    /**
+     * Desteklenen satırlar:
+     *   NEC 0 12        (adres komut)
+     *   NEC 0x00 0x12
+     *   RC5 0 12
+     *   0x12  veya  12  (mevcut protokol + adres ile komut)
+     *   0 12            (mevcut protokolde adres komut)
+     *   RAW 38000 9000 4500 560 560 ...   (mikrosaniye)
+     *   0000 006D 0022 0000 ...           (Pronto hex)
+     */
+    private fun parseLine(raw: String): Pair<Int, IntArray>? {
+        val t = raw.trim().split(Regex("[\\s,;]+")).filter { it.isNotEmpty() }
+        if (t.isEmpty()) return null
+        val first = t[0].uppercase()
+
+        // RAW
+        if (first == "RAW") {
+            if (t.size < 4) return null
+            val f = num(t[1]) ?: return null
+            val p = t.drop(2).map { it.toIntOrNull() ?: return null }.toIntArray()
+            return Pair(f, p)
+        }
+
+        // Pronto
+        if (t.size >= 6 && t[0] == "0000" && t.all { it.length <= 4 && it.toIntOrNull(16) != null }) {
+            val v = t.map { it.toInt(16) }
+            val unit = v[1] * 0.241246
+            if (unit <= 0.0) return null
+            val freq = (1000000.0 / unit).toInt()
+            val once = v[2]
+            val rep = v[3]
+            val n = if (once > 0) once else rep
+            val start = 4
+            if (n <= 0 || start + n * 2 > v.size) return null
+            val p = IntArray(n * 2) { i -> (v[start + i] * unit).toInt().coerceAtLeast(1) }
+            return Pair(freq, p)
+        }
+
+        // NEC / RC5
+        var p = proto()
+        var rest = t
+        if (first == "NEC" || first == "RC5") {
+            p = first
+            rest = t.drop(1)
+        }
+        val nums = rest.map { num(it) ?: return null }
+        val a: Int
+        val c: Int
+        when (nums.size) {
+            1 -> { a = prefs.getInt("addr_$p", 0); c = nums[0] }
+            2 -> { a = nums[0]; c = nums[1] }
+            else -> return null
+        }
+        return if (p == "NEC") {
+            Pair(38000, IrEncoder.nec(a, c))
+        } else {
+            toggle = !toggle
+            Pair(36000, IrEncoder.rc5(a and 31, c and 127, toggle))
+        }
+    }
+
+    // ---------- Manuel kod penceresi ----------
+
+    private fun openManual(k: Key?) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        val help = TextView(this).apply {
+            textSize = 12f
+            text = "Örnekler:\nNEC 0 12\nRC5 0 12\n0x12  (mevcut protokol)\nRAW 38000 9000 4500 560 560 ...\nPronto: 0000 006D 0022 ..."
+        }
+        val edit = EditText(this).apply {
+            minLines = 3
+            gravity = Gravity.TOP
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            hint = "Kod satırı"
+            if (k != null) setText(prefs.getString("line_${k.id}", "") ?: "")
+        }
+        box.addView(help)
+        box.addView(edit)
+
+        val b = AlertDialog.Builder(this)
+            .setTitle(if (k == null) "Manuel kod gönder" else "Manuel kod: ${name(k)}")
+            .setView(box)
+            .setPositiveButton("Gönder", null)
+            .setNegativeButton("Kapat", null)
+        if (k != null) b.setNeutralButton("Kaydet", null)
+        val d = b.create()
+        d.show()
+
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            sendLine(edit.text.toString())
+        }
+        if (k != null) {
+            d.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                val s = edit.text.toString().trim()
+                if (s.isEmpty()) {
+                    prefs.edit().remove("line_${k.id}").apply()
+                    Toast.makeText(this, "${name(k)}: manuel kod silindi", Toast.LENGTH_SHORT).show()
+                    d.dismiss()
+                } else if (parseLine(s) == null) {
+                    Toast.makeText(this, "Kod satırı anlaşılamadı", Toast.LENGTH_LONG).show()
+                } else {
+                    prefs.edit().putString("line_${k.id}", s).apply()
+                    Toast.makeText(this, "${name(k)} kaydedildi", Toast.LENGTH_SHORT).show()
+                    d.dismiss()
+                }
+            }
+        }
+    }
+
+    // ---------- Tarama ----------
 
     private fun stopScan() {
         scanRunnable?.let { handler.removeCallbacks(it) }
@@ -199,7 +352,7 @@ class MainActivity : Activity() {
         var auto = true
 
         val d = AlertDialog.Builder(this)
-            .setTitle("Tarama: ${k.label.ifEmpty { k.id }}  ($p, adres $a)")
+            .setTitle("Tarama: ${name(k)}  ($p, adres $a)")
             .setMessage("Başlıyor... TV'ye doğrultun.")
             .setPositiveButton("✔ Kaydet", null)
             .setNeutralButton("◀ Geri", null)
@@ -239,7 +392,9 @@ class MainActivity : Activity() {
         d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             if (cur >= 0) {
                 prefs.edit().putInt("code_${p}_${k.id}", cur).apply()
-                Toast.makeText(this, "Kaydedildi: ${k.label.ifEmpty { k.id }} = $cur", Toast.LENGTH_SHORT).show()
+                // taranan kod, eski manuel satırın önüne geçsin
+                prefs.edit().remove("line_${k.id}").apply()
+                Toast.makeText(this, "Kaydedildi: ${name(k)} = $cur", Toast.LENGTH_SHORT).show()
             }
             auto = false
             stopScan()
