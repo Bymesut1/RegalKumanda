@@ -4,8 +4,10 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.SharedPreferences
-import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.hardware.ConsumerIrManager
 import android.os.Bundle
 import android.os.Handler
@@ -22,7 +24,27 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
-data class Key(val id: String, val label: String, val rc5: Int = -1, val color: Int? = null)
+/** rc5: gömülü RC5 komutu (sistem 0). title: pencere başlığında görünen ad. */
+data class Key(val id: String, val label: String, val rc5: Int = -1, val title: String = "")
+
+/** Kırmızı güç simgesi çizen buton (fontta simge olmadığı için çizim). */
+class PowerButton(context: Context) : Button(context) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FF3B30")
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = minOf(width, height) * 0.26f
+        p.strokeWidth = r * 0.30f
+        canvas.drawArc(RectF(cx - r, cy - r, cx + r, cy + r), -60f, 300f, false, p)
+        canvas.drawLine(cx, cy - r * 1.2f, cx, cy - r * 0.1f, p)
+    }
+}
 
 class MainActivity : Activity() {
 
@@ -38,26 +60,17 @@ class MainActivity : Activity() {
     private lateinit var addrEdit: EditText
     private lateinit var statusTv: TextView
 
+    // Gömülü RC5 kodları (sistem 0)
     private val rows: List<List<Key>> = listOf(
-        listOf(Key("power", "⏻", 12, Color.parseColor("#B71C1C")), Key("source", "SOURCE")),
+        listOf(Key("power", "", 12, "GÜÇ"), Key("source", "SOURCE", 56)),
         listOf(Key("1", "1", 1), Key("2", "2", 2), Key("3", "3", 3)),
         listOf(Key("4", "4", 4), Key("5", "5", 5), Key("6", "6", 6)),
         listOf(Key("7", "7", 7), Key("8", "8", 8), Key("9", "9", 9)),
-        listOf(Key("tv", "TV"), Key("0", "0", 0), Key("swap", "⟳")),
-        listOf(Key("vup", "V+", 16), Key("mute", "🔇", 13), Key("pup", "P+", 32)),
-        listOf(Key("vdn", "V−", 17), Key("info", "i", 15), Key("pdn", "P−", 33)),
-        listOf(Key("menu", "MENU", 82), Key("up", "▲", 80), Key("qmenu", "Q.MENU")),
-        listOf(Key("left", "◀", 85), Key("ok", "OK", 87), Key("right", "▶", 86)),
-        listOf(Key("back", "BACK"), Key("down", "▼", 81), Key("exit", "EXIT")),
-        listOf(
-            Key("red", "", 109, Color.parseColor("#D32F2F")),
-            Key("green", "", 110, Color.parseColor("#388E3C")),
-            Key("yellow", "", 111, Color.parseColor("#FBC02D")),
-            Key("blue", "", 112, Color.parseColor("#1976D2"))
-        ),
-        listOf(Key("lang", "LANG"), Key("sub", "SUB"), Key("aspect", "ASPECT")),
-        listOf(Key("rew", "⏪"), Key("pause", "⏸"), Key("ff", "⏩")),
-        listOf(Key("rec", "⏺"), Key("play", "▶️"), Key("stop", "⏹"))
+        listOf(Key("swap", "⟳", 98), Key("0", "0", 0), Key("mute", "🔇", 13, "SESSİZ")),
+        listOf(Key("vup", "V+", 16), Key("pup", "P+", 96)),
+        listOf(Key("vdn", "V−", 17), Key("pdn", "P−", 97)),
+        listOf(Key("menu", "MENU", 48), Key("up", "▲", 20), Key("qmenu", "Q.MENU", 107)),
+        listOf(Key("lang", "LANG", 79), Key("down", "▼", 19), Key("ok", "OK", 117))
     )
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -66,7 +79,7 @@ class MainActivity : Activity() {
 
     private fun addr(): Int = prefs.getInt("addr_${proto()}", 0)
 
-    private fun name(k: Key) = k.label.ifEmpty { k.id }
+    private fun name(k: Key) = if (k.title.isNotEmpty()) k.title else k.label.ifEmpty { k.id }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -132,10 +145,10 @@ class MainActivity : Activity() {
         for (row in rows) {
             val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             for (k in row) {
-                val b = Button(this).apply {
+                val b: Button = if (k.id == "power") PowerButton(this) else Button(this)
+                b.apply {
                     text = k.label
                     textSize = 16f
-                    if (k.color != null) backgroundTintList = ColorStateList.valueOf(k.color)
                     setOnClickListener { onKey(k) }
                     setOnLongClickListener {
                         openManual(k)
@@ -226,13 +239,9 @@ class MainActivity : Activity() {
 
     /**
      * Desteklenen satırlar:
-     *   NEC 0 12        (adres komut)
-     *   NEC 0x00 0x12
-     *   RC5 0 12
-     *   0x12  veya  12  (mevcut protokol + adres ile komut)
-     *   0 12            (mevcut protokolde adres komut)
-     *   RAW 38000 9000 4500 560 560 ...   (mikrosaniye)
-     *   0000 006D 0022 0000 ...           (Pronto hex)
+     *   NEC 0 12  /  RC5 0 12  /  0x12  /  12  /  0 12
+     *   RAW 38000 9000 4500 560 560 ...
+     *   0000 006D 0022 ...   (Pronto hex)
      */
     private fun parseLine(raw: String): Pair<Int, IntArray>? {
         val t = raw.trim().split(Regex("[\\s,;]+")).filter { it.isNotEmpty() }
@@ -301,7 +310,16 @@ class MainActivity : Activity() {
             gravity = Gravity.TOP
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             hint = "Kod satırı"
-            if (k != null) setText(prefs.getString("line_${k.id}", "") ?: "")
+            if (k != null) {
+                val saved = prefs.getString("line_${k.id}", "") ?: ""
+                setText(
+                    when {
+                        saved.isNotBlank() -> saved
+                        k.rc5 >= 0 -> "RC5 0 ${k.rc5}"
+                        else -> ""
+                    }
+                )
+            }
         }
         box.addView(help)
         box.addView(edit)
@@ -392,7 +410,6 @@ class MainActivity : Activity() {
         d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             if (cur >= 0) {
                 prefs.edit().putInt("code_${p}_${k.id}", cur).apply()
-                // taranan kod, eski manuel satırın önüne geçsin
                 prefs.edit().remove("line_${k.id}").apply()
                 Toast.makeText(this, "Kaydedildi: ${name(k)} = $cur", Toast.LENGTH_SHORT).show()
             }
